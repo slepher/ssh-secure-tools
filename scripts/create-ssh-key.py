@@ -16,6 +16,10 @@ import tempfile
 SSH_KEYGEN = '/usr/bin/ssh-keygen'
 SC_AUTH = '/usr/sbin/sc_auth'
 APPLE_PROVIDER = '/usr/lib/ssh-keychain.dylib'
+PKCS11_ECDSA_CURVES = {
+    'secure-enclave-ecdsa': 256,
+    'secure-enclave-ecdsa-p384': 384,
+}
 
 
 def ctk_identities():
@@ -44,10 +48,11 @@ def pkcs11_public_keys(module_path):
     return keys
 
 
-def _create_ctk_identity(label):
+def _create_ctk_identity(label, curve):
+    key_kind = f'p-{curve}-ne'
     before = ctk_identities()
     subprocess.run(
-        [SC_AUTH, 'create-ctk-identity', '-l', label, '-k', 'p-256-ne', '-t', 'bio'],
+        [SC_AUTH, 'create-ctk-identity', '-l', label, '-k', key_kind, '-t', 'bio'],
         check=True,
     )
     after = ctk_identities()
@@ -59,9 +64,9 @@ def _create_ctk_identity(label):
             'Inspect sc_auth list-ctk-identities before retrying.'
         )
     key_hash = created.pop()
-    if after[key_hash] != ('p-256-ne', 'bio'):
+    if after[key_hash] != (key_kind, 'bio'):
         raise RuntimeError(
-            f'The new CTK key {key_hash} is not non-exportable and biometric-protected '
+            f'Expected CTK key {key_hash} to be {key_kind} with bio protection '
             f'(got {after[key_hash]}).'
         )
     print('Created CTK identity ' + key_hash, flush=True)
@@ -77,11 +82,12 @@ def create_pair(args, directory, comment):
         subprocess.run(command, check=True)
         return generated, Path(str(generated) + '.pub')
 
-    if args.type == 'secure-enclave-ecdsa':
+    if args.type in PKCS11_ECDSA_CURVES:
+        curve = PKCS11_ECDSA_CURVES[args.type]
         module_path = Path(args.pkcs11_module).expanduser().absolute()
         before_ctk = ctk_identities()
         before_keys = pkcs11_public_keys(module_path) if before_ctk else set()
-        key_hash = _create_ctk_identity(args.label)
+        key_hash = _create_ctk_identity(args.label, curve)
         after_keys = pkcs11_public_keys(module_path)
         new_keys = after_keys - before_keys
         if len(new_keys) != 1:
@@ -90,13 +96,14 @@ def create_pair(args, directory, comment):
                 f'(found {len(new_keys)}). Inspect ssh-keygen -D {module_path}.'
             )
         key_type, key_blob = new_keys.pop()
-        if key_type != 'ecdsa-sha2-nistp256':
-            raise RuntimeError(f'Unexpected PKCS#11 ECDSA public key type: {key_type}')
+        expected_type = f'ecdsa-sha2-nistp{curve}'
+        if key_type != expected_type:
+            raise RuntimeError(f'Expected {expected_type} for CTK identity {key_hash}, got {key_type}')
         public = directory / 'id_ecdsa.pub'
         public.write_text(f'{key_type} {key_blob} {comment}\n')
         return None, public
 
-    key_hash = _create_ctk_identity(args.label)
+    key_hash = _create_ctk_identity(args.label, 256)
     environment = dict(os.environ, KEYCHAIN_CERTIFICATES=key_hash)
     subprocess.run(
         [SSH_KEYGEN, '-w', APPLE_PROVIDER, '-K', '-N', ''],
@@ -120,13 +127,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         '--type',
-        choices=('ed25519', 'secure-enclave', 'secure-enclave-ecdsa'),
+        choices=('ed25519', 'secure-enclave', *PKCS11_ECDSA_CURVES),
         default='ed25519',
     )
     parser.add_argument('--file', required=True, help='Destination private-key, key-handle, or public-key path')
     parser.add_argument('--comment', help='Public-key comment')
     parser.add_argument('--label', help='CTK identity label, required for secure-enclave modes')
-    parser.add_argument('--pkcs11-module', help='PKCS#11 module path, required for secure-enclave-ecdsa')
+    parser.add_argument('--pkcs11-module', help='PKCS#11 module path, required for standard Secure Enclave ECDSA')
     parser.add_argument('--prompt-passphrase', action='store_true', help='Let ssh-keygen prompt for an Ed25519 passphrase')
     parser.add_argument('--archive-dir', help='Empty directory for existing key files before replacement')
     args = parser.parse_args()
@@ -134,9 +141,9 @@ def main():
     if args.type == 'secure-enclave':
         if not args.label or args.prompt_passphrase or args.pkcs11_module:
             parser.error('secure-enclave requires --label and does not accept --prompt-passphrase or --pkcs11-module')
-    elif args.type == 'secure-enclave-ecdsa':
+    elif args.type in PKCS11_ECDSA_CURVES:
         if not args.label or not args.pkcs11_module or args.prompt_passphrase:
-            parser.error('secure-enclave-ecdsa requires --label and --pkcs11-module and does not accept --prompt-passphrase')
+            parser.error(f'{args.type} requires --label and --pkcs11-module and does not accept --prompt-passphrase')
         module_path = Path(args.pkcs11_module).expanduser().absolute()
         if not module_path.is_file() or not os.access(module_path, os.R_OK):
             parser.error(f'PKCS#11 module must be a readable file: {module_path}')
@@ -145,7 +152,7 @@ def main():
             parser.error('--label and --pkcs11-module apply only to secure-enclave modes')
 
     raw_target = Path(args.file).expanduser().absolute()
-    if args.type == 'secure-enclave-ecdsa':
+    if args.type in PKCS11_ECDSA_CURVES:
         public = raw_target if raw_target.suffix == '.pub' else Path(str(raw_target) + '.pub')
         target = None
         pair = (public,)

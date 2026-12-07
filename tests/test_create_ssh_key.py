@@ -64,31 +64,42 @@ with tempfile.TemporaryDirectory(prefix='ssh-key-check-') as temporary:
     assert public_handle.read_text().endswith(' test@secure-enclave\n')
     assert calls[0][0][-4:] == ['-k', 'p-256-ne', '-t', 'bio']
 
-    ecdsa_dir = root / 'hardware-ecdsa'
-    ecdsa_dir.mkdir()
     fake_module = root / 'keychain-pkcs11.dylib'
     fake_module.write_bytes(b'fake-pkcs11')
     before_pubkeys = {('ecdsa-sha2-nistp256', 'AAAAEXISTING')}
-    after_pubkeys = before_pubkeys | {('ecdsa-sha2-nistp256', 'AAAANEWKEY')}
     ecdsa_calls = []
 
     def ecdsa_run(command, **options):
         ecdsa_calls.append(command)
         return subprocess.CompletedProcess(command, 0)
 
-    ecdsa_args = SimpleNamespace(
-        type='secure-enclave-ecdsa',
-        label='secure-ecdsa-test',
-        pkcs11_module=str(fake_module),
-    )
-    with patch.object(module, 'ctk_identities', side_effect=[before, before, after]), \
-            patch.object(module, 'pkcs11_public_keys', side_effect=[before_pubkeys, after_pubkeys]), \
-            patch.object(module.subprocess, 'run', side_effect=ecdsa_run), \
-            redirect_stdout(StringIO()):
-        priv, pub = module.create_pair(ecdsa_args, ecdsa_dir, 'test@secure-ecdsa')
-    assert priv is None
-    assert pub.read_text() == 'ecdsa-sha2-nistp256 AAAANEWKEY test@secure-ecdsa\n'
-    assert ecdsa_calls == [[module.SC_AUTH, 'create-ctk-identity', '-l', 'secure-ecdsa-test', '-k', 'p-256-ne', '-t', 'bio']]
+    for mode, curve, filename in (
+        ('secure-enclave-ecdsa', 256, 'ecdsa256.pub'),
+        ('secure-enclave-ecdsa-p384', 384, 'ecdsa384'),
+    ):
+        ecdsa_calls.clear()
+        ctk_type = f'p-{curve}-ne'
+        ssh_type = f'ecdsa-sha2-nistp{curve}'
+        after_ctk = {**before, '2' * 40: (ctk_type, 'bio')}
+        after_pubkeys = before_pubkeys | {(ssh_type, 'AAAANEWKEY')}
+        pub = root / f'ecdsa{curve}.pub'
+        argv = [
+            str(script), '--type', mode, '--file', str(root / filename),
+            '--label', 'secure-ecdsa-test', '--pkcs11-module', str(fake_module),
+            '--comment', 'test@secure-ecdsa',
+        ]
+        with patch.object(sys, 'argv', argv), \
+                patch.object(module, 'ctk_identities', side_effect=[before, before, after_ctk]), \
+                patch.object(module, 'pkcs11_public_keys', side_effect=[before_pubkeys, after_pubkeys]), \
+                patch.object(module.subprocess, 'run', side_effect=ecdsa_run), \
+                redirect_stdout(StringIO()):
+            module.main()
+        assert not pub.with_suffix('').exists()
+        assert pub.read_text() == f'{ssh_type} AAAANEWKEY test@secure-ecdsa\n'
+        assert ecdsa_calls == [
+            [module.SC_AUTH, 'create-ctk-identity', '-l', 'secure-ecdsa-test', '-k', ctk_type, '-t', 'bio'],
+            [module.SSH_KEYGEN, '-lf', str(pub)],
+        ]
 
     # Archive verification must run before create_pair so archive failures never create orphan CTK keys.
     bad_archive = root / 'bad-archive'
@@ -110,4 +121,4 @@ with tempfile.TemporaryDirectory(prefix='ssh-key-check-') as temporary:
     assert not create_called
     assert not bad_archive.exists()
 
-print('PASS: Ed25519 generation and archive; overwrite refusal; Secure Enclave SK and PKCS#11 ECDSA routing')
+print('PASS: Ed25519 generation and archive; overwrite refusal; Secure Enclave SK and PKCS#11 P-256/P-384')

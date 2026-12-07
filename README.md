@@ -8,7 +8,7 @@
 | :--- | :--- | :--- |
 | SSH 连接封装 | `scripts/ssh-connect` | 隔离 `ssh-agent` 管理、Touch ID 自定义弹窗文案、硬件签名拒绝精准诊断 |
 | MySQL 安全隧道 | `scripts/mysql-tunnel.zsh` | 独立 Unix socket 隧道、自动凭据读取与退出清理（查询 / TSV / Dump） |
-| SSH 密钥管理 | `scripts/create-ssh-key.py` | 创建/归档轮换 Ed25519、原生 `sk-ecdsa` 与 PKCS#11 `ecdsa-sha2-nistp256` 密钥 |
+| SSH 密钥管理 | `scripts/create-ssh-key.py` | 创建/归档轮换 Ed25519、原生 `sk-ecdsa` 与 PKCS#11 ECDSA P-256/P-384 密钥 |
 | Agent Skills | `skills/*` | 4 个可独立分发的连接审阅、诊断与 MySQL 隧道/导出技能 |
 
 ---
@@ -17,7 +17,7 @@
 
 - **基础工具**：Zsh、Python 3、OpenSSH（`ssh` / `ssh-agent` / `ssh-add` 按 `PATH` 顺序查找，`create-ssh-key.py` 使用 `/usr/bin/ssh-keygen`）以及 macOS 系统 `security`（`/usr/bin/security`）。
 - **MySQL 隧道与导出**：标准 `mysql` 客户端、`mysqldump` 与 `my_print_defaults`（通常随 `mysql-client` 一并提供，用于解析 `~/.my.cnf`）即可完成查询、TSV 输出和传统 SQL 导出，**不强依赖 `mysqlsh`**；仅在使用 `mysql_tunnel --dump/-d`（`util.dumpTables()`）或 `--js`/`--py` 时需要安装 MySQL Shell（`mysqlsh` 及其 `mysql-secret-store-keychain`）。
-- **Secure Enclave 认证**：支持 `create-ctk-identity` 的 `sc_auth` 与已录入的 Touch ID；原生 `sk-ecdsa` 模式依赖 Apple `/usr/lib/ssh-keychain.dylib`，标准 `ecdsa-sha2-nistp256` 模式依赖 `keychain-pkcs11.dylib`（见下文[获取方式](#keychain-pkcs11-兼容性下载与构建)，可直接下载预编译动态库或从源码编译）。
+- **Secure Enclave 认证**：需要支持 `create-ctk-identity` 的 `sc_auth` 及已录入的 Touch ID。原生 `sk-ecdsa` 模式依赖 Apple `/usr/lib/ssh-keychain.dylib`。标准 ECDSA 使用 [`keychain-pkcs11.dylib`](#keychain-pkcs11-兼容性下载与构建)，可接入 P-256 和受系统支持的 [P-384](#secure-enclave-p-384)。
 
 ---
 
@@ -100,7 +100,7 @@ cd keychain-pkcs11
   codesign --force --sign - .libs/keychain-pkcs11.dylib
 ```
 
-> **使用说明**：无论是直接下载还是本地编译，得到的 `keychain-pkcs11.dylib` 用法完全一致。使用 `--pkcs11-module` 时传入该动态库的绝对路径；使用 `--secure-ecdsa-dir` 时，将动态库与对应公钥放在同一目录即可。
+> **使用说明**：使用 `--pkcs11-module` 时传入动态库的绝对路径，并用 `--pkcs11-pubkey` 指定公钥。使用 `--secure-ecdsa-dir DIR` 时，目录内应有 `keychain-pkcs11.dylib` 和 `id_ecdsa.pub`。
 
 ---
 
@@ -169,13 +169,14 @@ mysqldump_tunnel staging app_db orders > "$HOME/exports/orders.sql"
 
 ## SSH 密钥创建与轮换
 
-`scripts/create-ssh-key.py` 支持三种密钥模式：
+`scripts/create-ssh-key.py` 支持四种密钥模式：
 
 | 模式（`--type`） | 公钥类型 | 适用场景 |
 | :--- | :--- | :--- |
 | `ed25519`（默认） | `ssh-ed25519` | **兼容性最广，通用场景优先选用**，支持跨设备迁移和绝大多数 SSH 服务端 |
 | `secure-enclave` | `sk-ecdsa-sha2-nistp256@openssh.com` | 需本机 Touch ID 硬件保护，且服务端支持 OpenSSH 8.2+ FIDO/SK 密钥 |
 | `secure-enclave-ecdsa` | `ecdsa-sha2-nistp256` | 需本机 Touch ID 硬件保护，但服务端不支持 `sk-*` 密钥类型（配合 `keychain-pkcs11` 使用） |
+| `secure-enclave-ecdsa-p384` | `ecdsa-sha2-nistp384` | 需要支持 `p-384-ne` 的 macOS 和允许 P-384 用户认证的服务端（配合 `keychain-pkcs11` 使用） |
 
 `ed25519` 模式默认生成无口令密钥；如需设置口令，可添加 `--prompt-passphrase`，由 `ssh-keygen` 在终端交互读取。
 
@@ -202,6 +203,31 @@ python3 scripts/create-ssh-key.py --type secure-enclave-ecdsa \
 # 5. 为现有普通私钥添加或修改口令（原口令为空时直接回车）
 ssh-keygen -p -f "$HOME/.ssh/id_ed25519"
 ```
+
+### Secure Enclave P-384
+
+`--type secure-enclave-ecdsa-p384` 通过 `sc_auth` 创建受 Touch ID 保护的 `p-384-ne` 身份。私钥留在 Secure Enclave，脚本只保存 OpenSSH 公钥。标签应选择尚未使用的值。
+
+```zsh
+python3 scripts/create-ssh-key.py --type secure-enclave-ecdsa-p384 \
+  --file "$HOME/.ssh/secure-ecdsa/id_ecdsa_p384.pub" --label secure-ecdsa-p384 \
+  --pkcs11-module "$HOME/.ssh/secure-ecdsa/keychain-pkcs11.dylib" \
+  --comment user@mac-secure-ecdsa-p384
+```
+
+确认指纹输出显示 `384` 和 `ECDSA`，再把 `id_ecdsa_p384.pub` 登记到负责验证你身份的 SSH 账号。若由堡垒机使用独立凭据连接目标机，将个人公钥登记在堡垒机账号。
+
+从仓库根目录运行下面的命令，将 `TARGET` 换成 SSH 目标别名或 `user@host`。命令只允许 P-384 公钥认证，便于验证这次连接用的是新密钥。
+
+```zsh
+scripts/ssh-connect \
+  --pkcs11-module "$HOME/.ssh/secure-ecdsa/keychain-pkcs11.dylib" \
+  --pkcs11-pubkey "$HOME/.ssh/secure-ecdsa/id_ecdsa_p384.pub" \
+  -o PreferredAuthentications=publickey \
+  -o PubkeyAcceptedAlgorithms=ecdsa-sha2-nistp384 TARGET
+```
+
+`ssh-connect` 会在独立的临时 agent 中加载指定身份。已在 M5、macOS 27.2.1 和 OpenSSH 10.5p1 上用同一 agent 验证文件签名：按 Touch ID 后签名通过，下一次取消后拒签，再次按 Touch ID 后恢复签名。这个测试验证了本机签名和验签。
 
 ### 安全与轮换说明
 
